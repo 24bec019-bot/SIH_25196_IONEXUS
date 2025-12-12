@@ -1,23 +1,5 @@
-# SIH_25196_INOXUS
+# SIH_25196_IONEXUS
 Design and develop a long/medium range day and night surveillance camera with the capability to see through fog, haze, dust, and in pitch-dark night conditions.
-
-SMART INDIA HACKATHON 2025
-Multi-Spectral Surveillance Camera
-Team Members:
-Jenifer R (Team Leader)
-Meena V
-Amirtha Rithanyaa M
-Gopi Krishnan S N
-Hariharan S
-Nanda Kishore K S
-
-Team Name: IONEXUS
-Team ID: 78405
-Problem Statement ID: 25SIH196
-Organization: Ministry of Home Affairs (MHA)
-Department: National Security Guard (NSG)
-Category: Hardware
-Theme: Miscellaneous
 Problem Statement Title: Surveillance during Extreme Weather Conditions
 Description:
 Design and develop a long/medium range day and night surveillance camera with the capability to see through fog, haze, dust, and in pitch-dark night conditions.
