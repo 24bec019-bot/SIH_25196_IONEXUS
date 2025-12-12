@@ -1,0 +1,882 @@
+Programs:
+//THERMAL
+import cv2
+import numpy as np
+import time
+import threading
+import board, busio
+import adafruit_mlx90640
+from picamera2 import Picamera2
+from datetime import datetime
+
+# ================= MODES =================
+MODE_VISIBLE = 0
+MODE_THERMAL = 1
+MODE_IR = 2
+current_mode = MODE_VISIBLE
+
+VIDEO_FPS = 25
+
+# ============ GLOBAL FRAMES =================
+visible_frame = None
+ir_frame = None
+thermal_frame = None
+thermal_running = True
+
+# ============ COMBINED WRITER ================
+video_writer = None
+video_filename = None
+
+# ============ THERMAL THREAD =================
+def thermal_worker():
+    global thermal_frame
+    try:
+        i2c = busio.I2C(board.SCL, board.SDA, frequency=800000)
+        mlx = adafruit_mlx90640.MLX90640(i2c)
+        mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_4_HZ
+        buf = np.zeros((768,))
+       
+        while thermal_running:
+            mlx.getFrame(buf)
+            img = buf.reshape((24,32))
+            img = cv2.resize(img, (640,480))
+            img = cv2.normalize(img,None,0,255,cv2.NORM_MINMAX).astype(np.uint8)
+            thermal_frame = cv2.applyColorMap(img, cv2.COLORMAP_INFERNO)
+            time.sleep(0.05)
+    except Exception as e:
+        print("Thermal error:", e)
+
+# ============ CREATE VIDEO WRITER =============
+def create_combined_writer(W, H):
+    name = f"combined_{datetime.now().strftime('%Y%m%d_%H%M%S')}.avi"
+    writer = cv2.VideoWriter(
+        name,
+        cv2.VideoWriter_fourcc(*"XVID"),
+        VIDEO_FPS,
+        (W, H)
+    )
+    return writer, name
+
+# ============ COMBINE 3 FRAMES ================
+def stack_frames(vis, ir, thr):
+    # Resize everything to match layout
+    vis = cv2.resize(vis, (640,480))
+    ir  = cv2.resize(ir,  (640,480))
+   
+    if thr is None:
+        thr = np.zeros((480,640,3),dtype=np.uint8)
+
+    # Top row (visible + ir)
+    top = np.hstack((vis, ir))
+
+    # Bottom row (thermal centered)
+    thr_padded = np.zeros((480,1280,3),dtype=np.uint8)
+    thr_padded[:,320:960] = thr  # center thermal
+
+    # Final stack (960 x 1280 frame)
+    final = np.vstack((top, thr_padded))
+    return final
+
+# ================= MAIN ======================
+def main():
+    global visible_frame, ir_frame, thermal_running
+    global video_writer, video_filename, current_mode
+
+    # Start thermal thread
+    threading.Thread(target=thermal_worker, daemon=True).start()
+    time.sleep(2)
+
+    # Init cameras
+    vis = Picamera2(1)
+    ir  = Picamera2(0)
+
+    vis.configure(vis.create_video_configuration(
+        main={"size":(1280,720),"format":"RGB888"}
+    ))
+    ir.configure(ir.create_video_configuration(
+        main={"size":(1280,720),"format":"RGB888"}
+    ))
+
+    vis.start()
+    ir.start()
+
+    cv2.namedWindow("CAM", cv2.WINDOW_NORMAL)
+
+    try:
+        while True:
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord('1'): current_mode = MODE_VISIBLE
+            elif key == ord('2'): current_mode = MODE_THERMAL
+            elif key == ord('3'): current_mode = MODE_IR
+            elif key == ord('q'): break
+
+            # -------- Capture all 3 frames --------
+            r = vis.capture_request()
+            visible_frame = r.make_array("main")
+            r.release()
+
+            r = ir.capture_request()
+            ir_frame = r.make_array("main")
+            r.release()
+
+            # -------- Combine into single frame --------
+            combined = stack_frames(
+                visible_frame,
+                ir_frame,
+                thermal_frame
+            )
+
+            # -------- Create writer (only once) --------
+            if video_writer is None:
+                H, W = combined.shape[:2]
+                video_writer, video_filename = create_combined_writer(W, H)
+                print("Recording →", video_filename)
+
+            # -------- Write combined frame --------
+            video_writer.write(combined)
+
+            # -------- Display selected mode --------
+            if current_mode == MODE_VISIBLE:
+                show = visible_frame
+            elif current_mode == MODE_IR:
+                show = ir_frame
+            else:
+                show = thermal_frame if thermal_frame is not None else np.zeros((480,640,3),np.uint8)
+
+            cv2.imshow("CAM", show)
+
+    finally:
+        thermal_running = False
+        vis.stop()
+        ir.stop()
+        if video_writer:
+            video_writer.release()
+            print("Saved:", video_filename)
+
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
+//Thermal 
+import cv2
+import numpy as np
+import gc
+import time
+import threading
+import board
+import busio
+import adafruit_mlx90640
+from picamera2 import Picamera2
+from hailo_platform import (
+    HEF, VDevice, InferVStreams,
+    InputVStreamParams, OutputVStreamParams,
+    FormatType
+)
+
+# ================== SETTINGS ==================
+HEF_PATH = "/usr/local/hailo/resources/models/hailo8l/yolov5n_seg.hef"
+LABELS_PATH = "/home/pi/hefs/coco.txt"
+
+INPUT_W, INPUT_H = 640, 640
+CONF_THRESH = 0.35
+IOU_THRESH = 0.45
+ZOOM = 1.0
+
+STRIDES = [8, 16, 32]
+ANCHORS = np.array([
+    [[10,13], [16,30], [33,23]],
+    [[30,61], [62,45], [59,119]],
+    [[116,90],[156,198],[373,326]]
+], dtype=np.float32)
+
+NC = 80  # classes
+NM = 32  # mask channels
+
+# Display modes
+MODE_VISIBLE = 0      # Visible camera with YOLO (CSI Port 1)
+MODE_THERMAL = 1      # Thermal camera only (I2C)
+MODE_IR_CUT = 2       # IR camera only (CSI Port 0)
+# ==============================================
+
+# Global variables
+current_mode = MODE_VISIBLE
+thermal_initialized = False
+thermal_running = True
+thermal_frame_raw = np.zeros((24 * 32,))
+thermal_img_2d = np.zeros((24, 32), dtype=np.float32)
+thermal_colored = None
+thermal_last_update = 0
+thermal_fps = 0
+
+# Camera objects - SEPARATE FOR EACH CAMERA!
+visible_camera = None  # For MODE_VISIBLE (CSI Port 1)
+ir_camera = None       # For MODE_IR_CUT (CSI Port 0)
+hailo_initialized = False
+inference_engine = None  # Will hold the Hailo inference engine
+
+def sigmoid(x):
+    return 1.0 / (1.0 + np.exp(-x))
+
+def box_iou(box, boxes):
+    x1 = np.maximum(box[0], boxes[:, 0])
+    y1 = np.maximum(box[1], boxes[:, 1])
+    x2 = np.minimum(box[2], boxes[:, 2])
+    y2 = np.minimum(box[3], boxes[:, 3])
+    inter = np.maximum(0, x2 - x1) * np.maximum(0, y2 - y1)
+    a1 = (box[2] - box[0]) * (box[3] - box[1])
+    a2 = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    return inter / (a1 + a2 - inter + 1e-6)
+
+def nms(boxes, scores, thr):
+    idxs = scores.argsort()[::-1]
+    keep = []
+    while idxs.size:
+        i = idxs[0]
+        keep.append(i)
+        if idxs.size == 1:
+            break
+        iou = box_iou(boxes[i], boxes[idxs[1:]])
+        idxs = idxs[1:][iou < thr]
+    return keep
+
+def apply_zoom(frame, zoom):
+    if zoom <= 1.0:
+        return frame
+    h, w = frame.shape[:2]
+    nh, nw = int(h / zoom), int(w / zoom)
+    y1 = (h - nh) // 2
+    x1 = (w - nw) // 2
+    crop = frame[y1:y1 + nh, x1:x1 + nw]
+    return cv2.resize(crop, (w, h))
+
+def init_thermal_camera():
+    """Initialize thermal camera (I2C)"""
+    global thermal_initialized
+   
+    try:
+        print("Initializing Thermal Camera (I2C)...")
+        i2c = busio.I2C(board.SCL, board.SDA, frequency=800000)
+        mlx = adafruit_mlx90640.MLX90640(i2c)
+        mlx.refresh_rate = adafruit_mlx90640.RefreshRate.REFRESH_4_HZ
+        print(f"✓ Thermal camera initialized at {mlx.refresh_rate}Hz")
+        return mlx
+    except Exception as e:
+        print(f"✗ Thermal camera error: {e}")
+        return None
+
+def thermal_worker():
+    """Thermal camera capture thread"""
+    global thermal_initialized, thermal_running, thermal_img_2d, thermal_colored
+    global thermal_last_update, thermal_fps
+   
+    mlx = init_thermal_camera()
+    if mlx is None:
+        thermal_initialized = False
+        return
+   
+    thermal_initialized = True
+    frame_count = 0
+    start_time = time.time()
+   
+    print("✓ Thermal camera started successfully!")
+   
+    while thermal_running:
+        try:
+            # Read thermal frame
+            mlx.getFrame(thermal_frame_raw)
+            thermal_img = np.reshape(thermal_frame_raw, (24, 32))
+           
+            # Remove NaN values
+            thermal_img = np.nan_to_num(thermal_img, nan=25.0)
+            thermal_img = np.clip(thermal_img, 0, 100)
+           
+            # Store for display
+            thermal_img_2d = thermal_img
+           
+            # Upscale for better visualization
+            thermal_up = cv2.resize(
+                thermal_img, (320, 240), interpolation=cv2.INTER_CUBIC
+            )
+           
+            # Normalize and apply colormap
+            min_t = np.min(thermal_img)
+            max_t = np.max(thermal_img)
+           
+            # Handle case where all values are the same
+            if max_t > min_t and not np.isnan(min_t) and not np.isnan(max_t):
+                # Safe normalization
+                normalized = ((thermal_up - min_t) / (max_t - min_t) * 255)
+                normalized = np.clip(normalized, 0, 255).astype(np.uint8)
+            else:
+                # Fallback: use fixed range
+                normalized = np.clip(thermal_up, 20, 40)
+                normalized = ((normalized - 20) / 20 * 255).astype(np.uint8)
+           
+            thermal_colored = cv2.applyColorMap(normalized, cv2.COLORMAP_INFERNO)
+           
+            # Update timestamp
+            thermal_last_update = time.time()
+           
+            # Calculate FPS
+            frame_count += 1
+            if frame_count >= 30:
+                elapsed = time.time() - start_time
+                thermal_fps = frame_count / elapsed
+                frame_count = 0
+                start_time = time.time()
+           
+            # Small delay to match refresh rate
+            time.sleep(0.05)
+           
+        except Exception as e:
+            print(f"Thermal capture error: {e}")
+            time.sleep(0.1)
+
+def init_visible_camera():
+    """Initialize VISIBLE camera on CSI Port 1"""
+    global visible_camera
+   
+    print("Initializing VISIBLE Camera (CSI Port 1)...")
+   
+    try:
+        # Use CSI Port 1 for visible camera
+        visible_camera = Picamera2(1)
+        print("✓ Using CSI Port 1 for VISIBLE camera (IMX477)")
+    except:
+        try:
+            visible_camera = Picamera2(0)
+            print("✓ Using CSI Port 0 for VISIBLE camera (fallback)")
+        except:
+            visible_camera = Picamera2()
+            print("✓ Using default camera port for VISIBLE camera")
+   
+    # Configure camera
+    try:
+        config = visible_camera.create_video_configuration(
+            main={"size": (1280, 720), "format": "RGB888"},
+            lores={"size": (640, 640), "format": "RGB888"},
+            controls={"FrameRate": 30}
+        )
+        visible_camera.configure(config)
+        print("✓ Visible camera configured with dual streams")
+    except:
+        config = visible_camera.create_preview_configuration(
+            main={"size": (1280, 720), "format": "RGB888"}
+        )
+        visible_camera.configure(config)
+        print("✓ Visible camera configured with single stream")
+   
+    visible_camera.start()
+    print("✓ VISIBLE Camera started successfully (CSI Port 1)")
+    return True
+
+def init_ir_camera():
+    """Initialize IR camera on CSI Port 0"""
+    global ir_camera
+   
+    print("Initializing IR Camera (CSI Port 0)...")
+   
+    try:
+        # Use CSI Port 0 for IR camera
+        ir_camera = Picamera2(0)
+        print("✓ Using CSI Port 0 for IR camera (OV5647)")
+    except:
+        try:
+            ir_camera = Picamera2(1)
+            print("✓ Using CSI Port 1 for IR camera (fallback)")
+        except:
+            ir_camera = Picamera2()
+            print("✓ Using default camera port for IR camera")
+   
+    # Configure camera (simpler config for IR)
+    try:
+        config = ir_camera.create_preview_configuration(
+            main={"size": (1280, 720), "format": "RGB888"}
+        )
+        ir_camera.configure(config)
+        print("✓ IR camera configured")
+    except Exception as e:
+        print(f"✗ IR camera configuration failed: {e}")
+        return False
+   
+    ir_camera.start()
+    print("✓ IR Camera started successfully (CSI Port 0)")
+    return True
+
+def init_hailo():
+    """Initialize Hailo for YOLO"""
+    global hailo_initialized, inference_engine
+   
+    try:
+        print("Loading Hailo model...")
+        hef = HEF(HEF_PATH)
+       
+        # Initialize VDevice
+        vdevice = VDevice()
+       
+        # Configure network group
+        ng = vdevice.configure(hef)[0]
+       
+        # Create input and output stream parameters
+        in_params = InputVStreamParams.make_from_network_group(
+            ng, quantized=True, format_type=FormatType.UINT8
+        )
+        out_params = OutputVStreamParams.make_from_network_group(
+            ng, quantized=False, format_type=FormatType.FLOAT32
+        )
+       
+        # Create inference engine
+        inference_engine = {
+            'vdevice': vdevice,
+            'ng': ng,
+            'in_params': in_params,
+            'out_params': out_params,
+            'hef': hef
+        }
+       
+        hailo_initialized = True
+        print("✓ Hailo model loaded and initialized")
+        return True
+    except Exception as e:
+        print(f"✗ Failed to load Hailo model: {e}")
+        import traceback
+        traceback.print_exc()
+        hailo_initialized = False
+        return False
+
+def prepare_frame_for_yolo(frame):
+    """Prepare frame for YOLOv5n inference"""
+    # Resize to model input size
+    infer_frame = cv2.resize(frame, (INPUT_W, INPUT_H))
+   
+    # Convert BGR to RGB (if needed)
+    if len(infer_frame.shape) == 3 and infer_frame.shape[2] == 3:
+        infer_frame = cv2.cvtColor(infer_frame, cv2.COLOR_BGR2RGB)
+   
+    return infer_frame
+
+def run_yolo_detection(frame, infer_frame):
+    """Run YOLO detection on frame"""
+    global hailo_initialized, inference_engine
+   
+    if not hailo_initialized or inference_engine is None:
+        return frame, []
+   
+    try:
+        # Prepare inference frame
+        infer_frame = prepare_frame_for_yolo(infer_frame)
+       
+        # Extract inference engine components
+        vdevice = inference_engine['vdevice']
+        ng = inference_engine['ng']
+        in_params = inference_engine['in_params']
+        out_params = inference_engine['out_params']
+       
+        # Create inference pipeline using context manager
+        with InferVStreams(ng, in_params, out_params) as pipeline:
+            with ng.activate() as ng_activation:
+                # Get input name
+                inp_name = ng.get_input_vstream_infos()[0].name
+               
+                # Run inference
+                results = pipeline.infer({
+                    inp_name: np.expand_dims(infer_frame, 0).astype(np.uint8)
+                })
+               
+                # Process results
+                heads = []
+                for t in results.values():
+                    arr = t[0]
+                    if arr.shape[-1] == 351:  # Detection heads
+                        heads.append(arr)
+               
+                if len(heads) != 3:
+                    return frame, []
+               
+                # Sort heads by size
+                heads.sort(key=lambda x: x.shape[0], reverse=True)
+                boxes, scores, clses = [], [], []
+               
+                # Process each detection head
+                for hi, h in enumerate(heads):
+                    H, W, _ = h.shape
+                    h = sigmoid(h.reshape(H, W, 3, NC + 5 + NM))
+                   
+                    # Create grid
+                    gy, gx = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
+                    grid = np.stack((gx, gy), -1)[..., None, :]
+                   
+                    # Calculate box coordinates
+                    xy = (h[..., :2] * 2 - 0.5 + grid) * STRIDES[hi]
+                    wh = (h[..., 2:4] * 2)**2 * ANCHORS[hi]
+                   
+                    # Calculate confidence scores
+                    conf = h[..., 4:5] * h[..., 5:5 + NC]
+                    sc = conf.max(-1)
+                    cid = conf.argmax(-1)
+                   
+                    # Filter by confidence threshold
+                    keep = sc > CONF_THRESH
+                    if not keep.any():
+                        continue
+                   
+                    # Store detections
+                    boxes.append(
+                        np.concatenate([xy[keep] - wh[keep]/2,
+                                       xy[keep] + wh[keep]/2], -1)
+                    )
+                    scores.append(sc[keep])
+                    clses.append(cid[keep])
+               
+                # If no detections found
+                if not boxes:
+                    return frame, []
+               
+                # Concatenate all detections
+                boxes = np.concatenate(boxes)
+                scores = np.concatenate(scores)
+                clses = np.concatenate(clses)
+               
+                # Apply Non-Maximum Suppression
+                keep = nms(boxes, scores, IOU_THRESH)
+                boxes, scores, clses = boxes[keep], scores[keep], clses[keep]
+               
+                # Draw detections on frame
+                ph, pw = frame.shape[:2]
+                sx, sy = pw / INPUT_W, ph / INPUT_H
+               
+                detection_boxes = []
+               
+                for b, s, c in zip(boxes, scores, clses):
+                    x1, y1, x2, y2 = b.astype(int)
+                   
+                    # Scale back to original frame size
+                    dx1, dy1 = int(x1 * sx), int(y1 * sy)
+                    dx2, dy2 = int(x2 * sx), int(y2 * sy)
+                   
+                    # Ensure coordinates are within frame bounds
+                    dx1 = max(0, min(dx1, pw - 1))
+                    dy1 = max(0, min(dy1, ph - 1))
+                    dx2 = max(0, min(dx2, pw - 1))
+                    dy2 = max(0, min(dy2, ph - 1))
+                   
+                    detection_boxes.append([dx1, dy1, dx2, dy2])
+                   
+                    # Draw bounding box
+                    cv2.rectangle(frame, (dx1, dy1), (dx2, dy2), (0, 255, 0), 2)
+                   
+                    # Draw label with confidence
+                    label = f"Class {c}: {float(s):.2f}"
+                    (label_width, label_height), baseline = cv2.getTextSize(
+                        label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2
+                    )
+                   
+                    # Draw label background
+                    cv2.rectangle(
+                        frame,
+                        (dx1, dy1 - label_height - baseline - 5),
+                        (dx1 + label_width, dy1),
+                        (0, 255, 0),
+                        -1
+                    )
+                   
+                    # Draw label text
+                    cv2.putText(
+                        frame, label,
+                        (dx1, dy1 - baseline - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2
+                    )
+               
+                return frame, detection_boxes
+       
+    except Exception as e:
+        print(f"YOLO inference error: {e}")
+        import traceback
+        traceback.print_exc()
+        return frame, []
+
+def display_thermal_frame():
+    """Display thermal camera feed"""
+    global thermal_colored, thermal_img_2d, thermal_fps
+   
+    if thermal_colored is None:
+        # Create blank frame
+        display = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(display, "Thermal Camera Not Available",
+                   (100, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+    else:
+        # Resize thermal for display
+        display = cv2.resize(thermal_colored, (640, 480))
+       
+        # Add temperature info
+        if thermal_img_2d is not None:
+            # Filter out NaN values
+            valid_temps = thermal_img_2d[~np.isnan(thermal_img_2d)]
+            if len(valid_temps) > 0:
+                min_temp = np.min(valid_temps)
+                max_temp = np.max(valid_temps)
+                avg_temp = np.mean(valid_temps)
+               
+                info_text = f"Temp: {avg_temp:.1f}C ({min_temp:.1f}-{max_temp:.1f})"
+                cv2.putText(display, info_text, (10, 30),
+                           cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+       
+        # Add FPS
+        cv2.putText(display, f"FPS: {thermal_fps:.1f}", (10, 60),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+   
+    # Add mode indicator
+    cv2.putText(display, "MODE: THERMAL CAMERA (I2C)", (10, 450),
+               cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+   
+    return display
+
+def display_visible_frame(frame, with_yolo=True, detection_boxes=[]):
+    """Display visible camera feed"""
+    display = frame.copy()
+   
+    # Add mode indicator
+    if with_yolo:
+        mode_text = "MODE: VISIBLE CAMERA WITH YOLOv5n (CSI Port 1)"
+        color = (0, 255, 0)  # Green
+    else:
+        mode_text = "MODE: IR-CUT CAMERA ONLY (CSI Port 0)"
+        color = (0, 165, 255)  # Orange
+   
+    cv2.putText(display, mode_text, (10, 30),
+               cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
+   
+    # Add object count if YOLO is active
+    if with_yolo:
+        cv2.putText(display, f"YOLOv5n Detections: {len(detection_boxes)}", (10, 60),
+                   cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+   
+    return display
+
+def print_help():
+    """Print help instructions"""
+    print("\n" + "="*70)
+    print("CAMERA SWITCH CONTROLS:")
+    print("="*70)
+    print("Press '1' - VISIBLE Camera with YOLOv5n (CSI Port 1 - IMX477)")
+    print("Press '2' - THERMAL Camera Only (I2C - MLX90640)")
+    print("Press '3' - IR-CUT Camera Only (CSI Port 0 - OV5647)")
+    print("Press 'q' - Quit Application")
+    print("Press 'h' - Show this help menu")
+    print("="*70 + "\n")
+
+def main():
+    global current_mode, thermal_running, hailo_initialized, inference_engine
+   
+    print("Starting Multi-Camera System with YOLOv5n...")
+    print("Camera Setup:")
+    print("  - VISIBLE: CSI Port 1 (IMX477) with YOLOv5n")
+    print("  - IR-CUT: CSI Port 0 (OV5647)")
+    print("  - THERMAL: I2C (MLX90640)")
+   
+    # Load labels
+    try:
+        with open(LABELS_PATH) as f:
+            labels = [l.strip() for l in f.readlines()]
+        print(f"Loaded {len(labels)} labels from {LABELS_PATH}")
+    except Exception as e:
+        print(f"Error loading labels: {e}")
+        labels = [f"Class {i}" for i in range(NC)]
+        print(f"Using default labels (0-{NC-1})")
+   
+    # Start thermal camera thread
+    print("\nStarting thermal camera thread...")
+    thermal_thread = threading.Thread(target=thermal_worker, daemon=True)
+    thermal_thread.start()
+   
+    # Give thermal camera time to initialize
+    time.sleep(2)
+   
+    # Initialize VISIBLE camera (CSI Port 1)
+    if not init_visible_camera():
+        print("Failed to initialize VISIBLE camera. Exiting...")
+        thermal_running = False
+        return
+   
+    # Initialize IR camera (CSI Port 0)
+    if not init_ir_camera():
+        print("Failed to initialize IR camera. Some modes may not work...")
+   
+    # Initialize Hailo for YOLOv5n
+    if not init_hailo():
+        print("Failed to initialize Hailo. YOLOv5n will not be available.")
+   
+    # Create display window
+    WIN_NAME = "Multi-Camera System with YOLOv5n"
+    cv2.namedWindow(WIN_NAME, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WIN_NAME, 960, 720)
+   
+    # Print help
+    print_help()
+   
+    frame_counter = 0
+    fps_start = time.time()
+    fps_counter = 0
+    last_fps = 0
+   
+    try:
+        while True:
+            loop_start = time.time()
+           
+            # Handle key presses
+            key = cv2.waitKey(1) & 0xFF
+           
+            if key == ord('1'):
+                current_mode = MODE_VISIBLE
+                print("Switched to: VISIBLE Camera with YOLOv5n (CSI Port 1)")
+            elif key == ord('2'):
+                current_mode = MODE_THERMAL
+                print("Switched to: THERMAL Camera (I2C)")
+            elif key == ord('3'):
+                current_mode = MODE_IR_CUT
+                print("Switched to: IR-CUT Camera Only (CSI Port 0)")
+            elif key == ord('h'):
+                print_help()
+            elif key == ord('q'):
+                print("Quitting...")
+                break
+            elif key == 27:  # ESC key
+                print("Quitting...")
+                break
+           
+            # Get frame based on mode
+            if current_mode == MODE_THERMAL:
+                # Display thermal camera
+                display_frame = display_thermal_frame()
+               
+            elif current_mode == MODE_VISIBLE:
+                # Get VISIBLE camera frame (CSI Port 1)
+                try:
+                    if visible_camera is None:
+                        raise Exception("Visible camera not initialized")
+                   
+                    req = visible_camera.capture_request()
+                   
+                    # Get display frame
+                    frame = req.make_array("main")
+                   
+                    # Get inference frame if YOLO is available
+                    if hailo_initialized:
+                        try:
+                            # Try to get lores stream for inference
+                            infer = req.make_array("lores")
+                        except:
+                            # Fallback to main stream resized
+                            infer = cv2.resize(frame, (INPUT_W, INPUT_H))
+                    else:
+                        infer = None
+                   
+                    req.release()
+                   
+                    # Apply zoom
+                    frame = apply_zoom(frame, ZOOM)
+                   
+                    # Run YOLO detection if inference is available
+                    if hailo_initialized and infer is not None:
+                        processed_frame, detection_boxes = run_yolo_detection(
+                            frame, infer
+                        )
+                        display_frame = display_visible_frame(
+                            processed_frame, True, detection_boxes
+                        )
+                    else:
+                        display_frame = display_visible_frame(frame, False)
+                       
+                except Exception as e:
+                    print(f"Visible camera error: {e}")
+                    # Create error frame
+                    display_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                    cv2.putText(display_frame, "Visible Camera Error",
+                               (200, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+           
+            elif current_mode == MODE_IR_CUT:
+                # Get IR camera frame (CSI Port 0)
+                try:
+                    if ir_camera is None:
+                        raise Exception("IR camera not initialized")
+                   
+                    req = ir_camera.capture_request()
+                    frame = req.make_array("main")
+                    req.release()
+                   
+                    # Apply zoom
+                    frame = apply_zoom(frame, ZOOM)
+                   
+                    # Display IR camera only
+                    display_frame = display_visible_frame(frame, False)
+                       
+                except Exception as e:
+                    print(f"IR camera error: {e}")
+                    # Create error frame
+                    display_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                    cv2.putText(display_frame, "IR Camera Error",
+                               (200, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+           
+            # Calculate FPS
+            fps_counter += 1
+            current_time = time.time()
+            if current_time - fps_start >= 1.0:
+                last_fps = fps_counter
+                fps_counter = 0
+                fps_start = current_time
+           
+            # Add FPS to all modes
+            cv2.putText(display_frame, f"FPS: {last_fps}",
+                       (display_frame.shape[1] - 120, 30),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+           
+            # Add help reminder
+            cv2.putText(display_frame, "Press 'h' for help",
+                       (10, display_frame.shape[0] - 10),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
+           
+            # Display frame
+            cv2.imshow(WIN_NAME, display_frame)
+           
+            # Check if window was closed
+            if cv2.getWindowProperty(WIN_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                break
+           
+            # Memory cleanup
+            frame_counter += 1
+            if frame_counter % 120 == 0:
+                gc.collect()
+           
+            # Small delay to prevent CPU hogging
+            time.sleep(0.001)
+           
+    except KeyboardInterrupt:
+        print("\nInterrupted by user")
+    except Exception as e:
+        print(f"Unexpected error in main loop: {e}")
+        import traceback
+        traceback.print_exc()
+    finally:
+        # Cleanup
+        thermal_running = False
+       
+        # Stop cameras
+        if visible_camera is not None:
+            visible_camera.stop()
+        if ir_camera is not None:
+            ir_camera.stop()
+       
+        # Cleanup Hailo if initialized
+        if hailo_initialized and inference_engine is not None:
+            try:
+                if 'vdevice' in inference_engine:
+                    inference_engine['vdevice'].__exit__(None, None, None)
+            except:
+                pass
+       
+        cv2.destroyAllWindows()
+        print("System shutdown complete")
+
+if __name__ == "__main__":
+    main()
