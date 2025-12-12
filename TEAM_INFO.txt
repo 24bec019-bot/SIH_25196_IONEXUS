@@ -1,0 +1,17 @@
+SMART INDIA HACKATHON 2025
+Multi-Spectral Surveillance Camera
+Team Members:
+Jenifer R (Team Leader)
+Meena V
+Amirtha Rithanyaa M
+Gopi Krishnan S N
+Hariharan S
+Nanda Kishore K S
+
+Team Name: IONEXUS
+Team ID: 78405
+Problem Statement ID: 25SIH196
+Organization: Ministry of Home Affairs (MHA)
+Department: National Security Guard (NSG)
+Category: Hardware
+Theme: Miscellaneous
